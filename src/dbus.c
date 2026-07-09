@@ -94,6 +94,23 @@ const char* introspection_xml_template =
 "       <arg name=\"success\" type=\"b\" direction=\"out\"/>\n"
 "    </method>\n"
 #endif
+"    <method name=\"AddDnsRecord\">\n"
+"      <arg name=\"type\" direction=\"in\" type=\"s\"/>\n"
+"      <arg name=\"name\" direction=\"in\" type=\"s\"/>\n"
+"      <arg name=\"value\" direction=\"in\" type=\"s\"/>\n"
+"      <arg name=\"ttl\" direction=\"in\" type=\"u\"/>\n"
+"    </method>\n"
+"    <method name=\"DeleteDnsRecord\">\n"
+"      <arg name=\"type\" direction=\"in\" type=\"s\"/>\n"
+"      <arg name=\"name\" direction=\"in\" type=\"s\"/>\n"
+"      <arg name=\"value\" direction=\"in\" type=\"s\"/>\n"
+"      <arg name=\"success\" direction=\"out\" type=\"b\"/>\n"
+"    </method>\n"
+"    <method name=\"ListDnsRecords\">\n"
+"      <arg name=\"records\" direction=\"out\" type=\"a(sssu)\"/>\n"
+"    </method>\n"
+"    <method name=\"ClearDnsRecords\">\n"
+"    </method>\n"
 "    <method name=\"GetMetrics\">\n"
 "      <arg name=\"metrics\" direction=\"out\" type=\"a{su}\"/>\n"
 "    </method>\n"
@@ -700,6 +717,260 @@ static DBusMessage *dbus_del_lease(DBusMessage* message)
 }
 #endif
 
+/* Runtime DNS records.
+
+   These A, AAAA and CNAME records live only in memory for the lifetime of
+   the daemon and are authoritative for local resolution, in the same spirit
+   as the runtime DHCP lease methods above. They are independent of the
+   configuration file, /etc/hosts and the lease database. */
+
+static unsigned short dbus_dns_rrtype(const char *type)
+{
+  unsigned short t = rrtype((char *)type);
+
+  if (t == T_A || t == T_AAAA || t == T_CNAME)
+    return t;
+
+  return 0;
+}
+
+static const char *dbus_dns_typename(unsigned short type)
+{
+  if (type == T_AAAA)
+    return "AAAA";
+  else if (type == T_CNAME)
+    return "CNAME";
+  else
+    return "A";
+}
+
+/* Render a record's value (address or CNAME target) as a string. buff must
+   be at least ADDRSTRLEN bytes; returns buff or the target pointer. */
+static const char *dbus_dns_value(struct dns_record *rec, char *buff)
+{
+  if (rec->type == T_CNAME)
+    return rec->target;
+
+  inet_ntop(rec->type == T_AAAA ? AF_INET6 : AF_INET, &rec->addr, buff, ADDRSTRLEN);
+  return buff;
+}
+
+static DBusMessage *dbus_add_dns_record(DBusMessage *message)
+{
+  DBusMessageIter iter;
+  const char *typestr, *name, *value;
+  dbus_uint32_t ttl;
+  unsigned short type;
+  union all_addr addr;
+  char *canon_name = NULL, *canon_target = NULL;
+  int nomem;
+
+  if (daemon->port == 0)
+    return dbus_message_new_error(message, DBUS_ERROR_FAILED,
+				  "DNS service is disabled");
+
+  if (!dbus_message_iter_init(message, &iter) ||
+      dbus_message_iter_get_arg_type(&iter) != DBUS_TYPE_STRING)
+    return dbus_message_new_error(message, DBUS_ERROR_INVALID_ARGS,
+				  "Expected record type as first argument");
+  dbus_message_iter_get_basic(&iter, &typestr);
+  dbus_message_iter_next(&iter);
+
+  if (dbus_message_iter_get_arg_type(&iter) != DBUS_TYPE_STRING)
+    return dbus_message_new_error(message, DBUS_ERROR_INVALID_ARGS,
+				  "Expected name as second argument");
+  dbus_message_iter_get_basic(&iter, &name);
+  dbus_message_iter_next(&iter);
+
+  if (dbus_message_iter_get_arg_type(&iter) != DBUS_TYPE_STRING)
+    return dbus_message_new_error(message, DBUS_ERROR_INVALID_ARGS,
+				  "Expected value as third argument");
+  dbus_message_iter_get_basic(&iter, &value);
+  dbus_message_iter_next(&iter);
+
+  if (dbus_message_iter_get_arg_type(&iter) != DBUS_TYPE_UINT32)
+    return dbus_message_new_error(message, DBUS_ERROR_INVALID_ARGS,
+				  "Expected TTL as fourth argument");
+  dbus_message_iter_get_basic(&iter, &ttl);
+
+  if (!(type = dbus_dns_rrtype(typestr)))
+    return dbus_message_new_error_printf(message, DBUS_ERROR_INVALID_ARGS,
+					 "Unsupported record type '%s'", typestr);
+
+  if (type == T_A)
+    {
+      if (!inet_pton(AF_INET, value, &addr.addr4))
+	return dbus_message_new_error_printf(message, DBUS_ERROR_INVALID_ARGS,
+					     "Invalid IPv4 address '%s'", value);
+    }
+  else if (type == T_AAAA)
+    {
+      if (!inet_pton(AF_INET6, value, &addr.addr6))
+	return dbus_message_new_error_printf(message, DBUS_ERROR_INVALID_ARGS,
+					     "Invalid IPv6 address '%s'", value);
+    }
+
+  if (ttl == 0)
+    ttl = daemon->local_ttl;
+
+  if (!(canon_name = canonicalise((char *)name, &nomem)))
+    return dbus_message_new_error_printf(message, DBUS_ERROR_INVALID_ARGS,
+					 "Invalid record name '%s'", name);
+
+  if (type == T_CNAME && !(canon_target = canonicalise((char *)value, &nomem)))
+    {
+      free(canon_name);
+      return dbus_message_new_error_printf(message, DBUS_ERROR_INVALID_ARGS,
+					   "Invalid CNAME target '%s'", value);
+    }
+
+  /* A CNAME must be the only record for a name. */
+  if (type == T_CNAME)
+    {
+      if (dns_record_find(NULL, T_A, canon_name, NULL, NULL) ||
+	  dns_record_find(NULL, T_AAAA, canon_name, NULL, NULL))
+	{
+	  free(canon_name);
+	  free(canon_target);
+	  return dbus_message_new_error_printf(message, DBUS_ERROR_INVALID_ARGS,
+					       "'%s' already has address records", name);
+	}
+    }
+  else if (dns_record_find(NULL, T_CNAME, canon_name, NULL, NULL))
+    {
+      free(canon_name);
+      return dbus_message_new_error_printf(message, DBUS_ERROR_INVALID_ARGS,
+					   "'%s' is a CNAME", name);
+    }
+
+  if (!dns_record_add(type, canon_name, (type == T_CNAME) ? NULL : &addr,
+		      canon_target, ttl, NULL))
+    {
+      free(canon_name);
+      free(canon_target);
+      return dbus_message_new_error(message, DBUS_ERROR_NO_MEMORY,
+				    "Failed to allocate DNS record");
+    }
+
+  free(canon_name);
+  free(canon_target);
+
+  return NULL;
+}
+
+static DBusMessage *dbus_del_dns_record(DBusMessage *message)
+{
+  DBusMessageIter iter;
+  const char *typestr, *name, *value;
+  unsigned short type;
+  union all_addr addr, *addrp = NULL;
+  char *canon_name = NULL, *canon_target = NULL, *target = NULL;
+  int nomem, count;
+  dbus_bool_t ret;
+  DBusMessage *reply;
+
+  if (!dbus_message_iter_init(message, &iter) ||
+      dbus_message_iter_get_arg_type(&iter) != DBUS_TYPE_STRING)
+    return dbus_message_new_error(message, DBUS_ERROR_INVALID_ARGS,
+				  "Expected record type as first argument");
+  dbus_message_iter_get_basic(&iter, &typestr);
+  dbus_message_iter_next(&iter);
+
+  if (dbus_message_iter_get_arg_type(&iter) != DBUS_TYPE_STRING)
+    return dbus_message_new_error(message, DBUS_ERROR_INVALID_ARGS,
+				  "Expected name as second argument");
+  dbus_message_iter_get_basic(&iter, &name);
+  dbus_message_iter_next(&iter);
+
+  if (dbus_message_iter_get_arg_type(&iter) != DBUS_TYPE_STRING)
+    return dbus_message_new_error(message, DBUS_ERROR_INVALID_ARGS,
+				  "Expected value as third argument");
+  dbus_message_iter_get_basic(&iter, &value);
+
+  if (!(type = dbus_dns_rrtype(typestr)))
+    return dbus_message_new_error_printf(message, DBUS_ERROR_INVALID_ARGS,
+					 "Unsupported record type '%s'", typestr);
+
+  if (!(canon_name = canonicalise((char *)name, &nomem)))
+    return dbus_message_new_error_printf(message, DBUS_ERROR_INVALID_ARGS,
+					 "Invalid record name '%s'", name);
+
+  /* A non-empty value narrows the match; an empty value removes every
+     record of this type and name. */
+  if (*value)
+    {
+      if (type == T_A)
+	{
+	  if (!inet_pton(AF_INET, value, &addr.addr4))
+	    {
+	      free(canon_name);
+	      return dbus_message_new_error_printf(message, DBUS_ERROR_INVALID_ARGS,
+						   "Invalid IPv4 address '%s'", value);
+	    }
+	  addrp = &addr;
+	}
+      else if (type == T_AAAA)
+	{
+	  if (!inet_pton(AF_INET6, value, &addr.addr6))
+	    {
+	      free(canon_name);
+	      return dbus_message_new_error_printf(message, DBUS_ERROR_INVALID_ARGS,
+						   "Invalid IPv6 address '%s'", value);
+	    }
+	  addrp = &addr;
+	}
+      else if (!(canon_target = target = canonicalise((char *)value, &nomem)))
+	{
+	  free(canon_name);
+	  return dbus_message_new_error_printf(message, DBUS_ERROR_INVALID_ARGS,
+					       "Invalid CNAME target '%s'", value);
+	}
+    }
+
+  count = dns_record_delete(type, canon_name, addrp, target);
+
+  free(canon_name);
+  free(canon_target);
+
+  ret = (count > 0);
+  if ((reply = dbus_message_new_method_return(message)))
+    dbus_message_append_args(reply, DBUS_TYPE_BOOLEAN, &ret, DBUS_TYPE_INVALID);
+
+  return reply;
+}
+
+static DBusMessage *dbus_list_dns_records(DBusMessage *message)
+{
+  DBusMessage *reply = dbus_message_new_method_return(message);
+  DBusMessageIter iter, array;
+  struct dns_record *rec;
+
+  dbus_message_iter_init_append(reply, &iter);
+  dbus_message_iter_open_container(&iter, DBUS_TYPE_ARRAY, "(sssu)", &array);
+
+  for (rec = daemon->dns_records; rec; rec = rec->next)
+    {
+      DBusMessageIter strct;
+      const char *typestr = dbus_dns_typename(rec->type);
+      const char *value;
+      char buff[ADDRSTRLEN];
+      dbus_uint32_t ttl = rec->ttl;
+
+      value = dbus_dns_value(rec, buff);
+
+      dbus_message_iter_open_container(&array, DBUS_TYPE_STRUCT, NULL, &strct);
+      dbus_message_iter_append_basic(&strct, DBUS_TYPE_STRING, &typestr);
+      dbus_message_iter_append_basic(&strct, DBUS_TYPE_STRING, &rec->name);
+      dbus_message_iter_append_basic(&strct, DBUS_TYPE_STRING, &value);
+      dbus_message_iter_append_basic(&strct, DBUS_TYPE_UINT32, &ttl);
+      dbus_message_iter_close_container(&array, &strct);
+    }
+
+  dbus_message_iter_close_container(&iter, &array);
+
+  return reply;
+}
+
 static DBusMessage *dbus_get_metrics(DBusMessage* message)
 {
   DBusMessage *reply = dbus_message_new_method_return(message);
@@ -902,6 +1173,22 @@ DBusHandlerResult message_handler(DBusConnection *connection,
       reply = dbus_del_lease(message);
     }
 #endif
+  else if (strcmp(method, "AddDnsRecord") == 0)
+    {
+      reply = dbus_add_dns_record(message);
+    }
+  else if (strcmp(method, "DeleteDnsRecord") == 0)
+    {
+      reply = dbus_del_dns_record(message);
+    }
+  else if (strcmp(method, "ListDnsRecords") == 0)
+    {
+      reply = dbus_list_dns_records(message);
+    }
+  else if (strcmp(method, "ClearDnsRecords") == 0)
+    {
+      dns_record_clear();
+    }
   else if (strcmp(method, "GetMetrics") == 0)
     {
       reply = dbus_get_metrics(message);
