@@ -34,6 +34,9 @@ static struct crec *really_insert(char *name, union all_addr *addr, unsigned sho
 				  time_t now,  unsigned long ttl, unsigned int flags);
 static void dump_cache_entry(struct crec *cache, time_t now);
 static char *querystr(char *desc, unsigned short type);
+#ifdef HAVE_DBUS
+static void cache_add_dns_records(void);
+#endif
 
 /* type->string mapping: this is also used by the name-hash function as a mixing table. */
 /* taken from https://www.iana.org/assignments/dns-parameters/dns-parameters.xhtml */
@@ -1718,6 +1721,12 @@ void cache_reload(void)
 #ifdef HAVE_INOTIFY
   set_dynamic_inotify(AH_HOSTS, total_size, (struct crec **)daemon->packet, revhashsz);
 #endif
+
+#ifdef HAVE_DBUS
+  /* Re-project runtime (D-Bus) DNS records. The config sweep above removed
+     their cache entries, but the records themselves live in the store. */
+  cache_add_dns_records();
+#endif
   
 } 
 
@@ -1846,6 +1855,80 @@ void cache_add_dhcp_entry(char *host_name, int prot,
    into the DNS cache as authoritative local answers by dns_records_update()
    (see below), in the same spirit as DHCP leases. */
 
+/* Project a single runtime record into the DNS cache as an authoritative
+   local record, exactly as a host-record or cname would be. The record is
+   marked immortal and tagged with SRC_DBUS so it can be recognised and
+   removed again by cache_unhash_dns_records(). */
+static void cache_add_dns_record(struct dns_record *rec)
+{
+  struct crec *crec;
+
+  if (!(crec = get_config_crec()))
+    return;
+
+  crec->uid = SRC_DBUS;
+  crec->ttd = rec->ttl;
+  crec->name.namep = rec->name;
+
+  if (rec->type == T_CNAME)
+    {
+      crec->flags = F_FORWARD | F_IMMORTAL | F_CONFIG | F_NAMEP | F_CNAME;
+      crec->addr.cname.target.name = rec->target;
+      crec->addr.cname.is_name_ptr = 1;
+    }
+  else
+    {
+      crec->flags = F_FORWARD | F_IMMORTAL | F_CONFIG | F_NAMEP |
+	((rec->type == T_AAAA) ? F_IPV6 : F_IPV4);
+      crec->addr = rec->addr;
+    }
+
+  cache_hash(crec);
+}
+
+/* Remove all runtime-record entries from the DNS cache. */
+static void cache_unhash_dns_records(void)
+{
+  struct crec *crec, **up;
+  int i;
+
+  for (i = 0; i < hash_size; i++)
+    for (crec = hash_table[i], up = &hash_table[i]; crec; crec = crec->hash_next)
+      if ((crec->flags & F_CONFIG) && crec->uid == SRC_DBUS)
+	{
+	  *up = crec->hash_next;
+	  free_config_crec(crec);
+	}
+      else
+	up = &crec->hash_next;
+}
+
+/* Project the whole runtime record set into the DNS cache. Called from
+   cache_reload() (after the config sweep has removed the old entries) and,
+   via dns_records_update(), after any mutation of the store. */
+static void cache_add_dns_records(void)
+{
+  struct dns_record *rec;
+
+  /* No DNS service means the cache is not initialised. */
+  if (daemon->port == 0)
+    return;
+
+  for (rec = daemon->dns_records; rec; rec = rec->next)
+    cache_add_dns_record(rec);
+}
+
+/* Rebuild the runtime-record cache entries from the store. Mirrors
+   lease_update_dns() for DHCP: the store is the source of truth. */
+static void dns_records_update(void)
+{
+  if (daemon->port == 0)
+    return;
+
+  cache_unhash_dns_records();
+  cache_add_dns_records();
+}
+
 static int dns_record_match(struct dns_record *rec, unsigned short type,
 			    char *name, union all_addr *addr, char *target)
 {
@@ -1924,6 +2007,8 @@ struct dns_record *dns_record_add(unsigned short type, char *name, union all_add
       if (updated)
 	*updated = 1;
 
+      dns_records_update();
+
       return rec;
     }
 
@@ -1957,6 +2042,8 @@ struct dns_record *dns_record_add(unsigned short type, char *name, union all_add
   rec->next = daemon->dns_records;
   daemon->dns_records = rec;
 
+  dns_records_update();
+
   return rec;
 }
 
@@ -1982,6 +2069,9 @@ int dns_record_delete(unsigned short type, char *name, union all_addr *addr, cha
 	up = &rec->next;
     }
 
+  if (count)
+    dns_records_update();
+
   return count;
 }
 
@@ -1999,6 +2089,8 @@ void dns_record_clear(void)
     }
 
   daemon->dns_records = NULL;
+
+  dns_records_update();
 }
 #endif /* HAVE_DBUS */
 
@@ -2374,6 +2466,10 @@ char *record_source(unsigned int index)
     return "config";
   else if (index == SRC_HOSTS)
     return HOSTSFILE;
+#ifdef HAVE_DBUS
+  else if (index == SRC_DBUS)
+    return "DBus";
+#endif
 
   for (ah = daemon->addn_hosts; ah; ah = ah->next)
     if (ah->index == index)

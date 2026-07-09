@@ -567,7 +567,12 @@ struct crec {
 /* Values of uid in crecs with F_CONFIG bit set. */
 #define SRC_CONFIG    1
 #define SRC_HOSTS     2
+#ifdef HAVE_DBUS
+#define SRC_DBUS      3   /* runtime records managed over D-Bus */
+#define SRC_AH        4
+#else
 #define SRC_AH        3
+#endif
 
 #define PIPE_OP_INSERT  1  /* Cache entry */
 #define PIPE_OP_RESULT  2  /* Validation result */
