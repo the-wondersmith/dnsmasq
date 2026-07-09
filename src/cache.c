@@ -1836,6 +1836,172 @@ void cache_add_dhcp_entry(char *host_name, int prot,
 }
 #endif
 
+#ifdef HAVE_DBUS
+/* Runtime DNS record store.
+
+   These records are created and destroyed at runtime (e.g. over D-Bus) and
+   live only in memory for the lifetime of the daemon: they are never read
+   from or written to configuration or lease files. The linked list rooted at
+   daemon->dns_records is the authoritative source; the records are projected
+   into the DNS cache as authoritative local answers by dns_records_update()
+   (see below), in the same spirit as DHCP leases. */
+
+static int dns_record_match(struct dns_record *rec, unsigned short type,
+			    char *name, union all_addr *addr, char *target)
+{
+  if (type != 0 && rec->type != type)
+    return 0;
+
+  if (name && !hostname_isequal(rec->name, name))
+    return 0;
+
+  /* An address selects only matching A/AAAA records. */
+  if (addr)
+    {
+      if (rec->type == T_A)
+	return memcmp(&rec->addr.addr4, &addr->addr4, INADDRSZ) == 0;
+      else if (rec->type == T_AAAA)
+	return memcmp(&rec->addr.addr6, &addr->addr6, IN6ADDRSZ) == 0;
+      else
+	return 0;
+    }
+
+  /* A target selects only matching CNAME records. */
+  if (target && (rec->type != T_CNAME || !hostname_isequal(rec->target, target)))
+    return 0;
+
+  return 1;
+}
+
+/* Enumerate matching records: pass start == NULL to begin, then the previous
+   return value to continue. type == 0, addr == NULL and target == NULL act as
+   wildcards; name is matched when non-NULL. */
+struct dns_record *dns_record_find(struct dns_record *start, unsigned short type,
+				   char *name, union all_addr *addr, char *target)
+{
+  struct dns_record *rec = start ? start->next : daemon->dns_records;
+
+  for (; rec; rec = rec->next)
+    if (dns_record_match(rec, type, name, addr, target))
+      return rec;
+
+  return NULL;
+}
+
+/* Add a record, or update an existing one with the same key. For A/AAAA the
+   key is (name, type, address), so a name may hold several addresses; for
+   CNAME the key is (name, type) and the target is replaced. If updated is
+   non-NULL it is set to 1 when an existing record was modified rather than a
+   new one created. Returns the record, or NULL on allocation failure. */
+struct dns_record *dns_record_add(unsigned short type, char *name, union all_addr *addr,
+				  char *target, unsigned long ttl, int *updated)
+{
+  struct dns_record *rec;
+
+  if (updated)
+    *updated = 0;
+
+  if (type == T_CNAME)
+    rec = dns_record_find(NULL, T_CNAME, name, NULL, NULL);
+  else
+    rec = dns_record_find(NULL, type, name, addr, NULL);
+
+  if (rec)
+    {
+      if (type == T_CNAME)
+	{
+	  char *t;
+
+	  if (!(t = whine_malloc(strlen(target) + 1)))
+	    return NULL;
+	  strcpy(t, target);
+	  free(rec->target);
+	  rec->target = t;
+	}
+
+      rec->ttl = ttl;
+
+      if (updated)
+	*updated = 1;
+
+      return rec;
+    }
+
+  if (!(rec = whine_malloc(sizeof(struct dns_record))))
+    return NULL;
+
+  if (!(rec->name = whine_malloc(strlen(name) + 1)))
+    {
+      free(rec);
+      return NULL;
+    }
+  strcpy(rec->name, name);
+
+  rec->type = type;
+  rec->ttl = ttl;
+  rec->target = NULL;
+
+  if (type == T_CNAME)
+    {
+      if (!(rec->target = whine_malloc(strlen(target) + 1)))
+	{
+	  free(rec->name);
+	  free(rec);
+	  return NULL;
+	}
+      strcpy(rec->target, target);
+    }
+  else
+    rec->addr = *addr;
+
+  rec->next = daemon->dns_records;
+  daemon->dns_records = rec;
+
+  return rec;
+}
+
+/* Delete all records matching (type, name, addr, target); wildcards as for
+   dns_record_find(). Returns the number of records removed. */
+int dns_record_delete(unsigned short type, char *name, union all_addr *addr, char *target)
+{
+  struct dns_record **up, *rec;
+  int count = 0;
+
+  up = &daemon->dns_records;
+  while ((rec = *up))
+    {
+      if (dns_record_match(rec, type, name, addr, target))
+	{
+	  *up = rec->next;
+	  free(rec->name);
+	  free(rec->target);
+	  free(rec);
+	  count++;
+	}
+      else
+	up = &rec->next;
+    }
+
+  return count;
+}
+
+/* Remove every runtime DNS record. */
+void dns_record_clear(void)
+{
+  struct dns_record *rec, *tmp;
+
+  for (rec = daemon->dns_records; rec; rec = tmp)
+    {
+      tmp = rec->next;
+      free(rec->name);
+      free(rec->target);
+      free(rec);
+    }
+
+  daemon->dns_records = NULL;
+}
+#endif /* HAVE_DBUS */
+
 /* Called when we put a local or DHCP name into the cache.
    Creates empty cache entries for subnames (ie,
    for three.two.one, for two.one and one), without

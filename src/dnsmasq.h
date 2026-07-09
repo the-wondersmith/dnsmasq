@@ -416,6 +416,24 @@ struct cname {
   struct cname *next, *targetp;
 }; 
 
+#ifdef HAVE_DBUS
+/* Runtime DNS records, created and removed at runtime (e.g. over D-Bus).
+   Held in memory for the lifetime of the daemon only: never read from or
+   written to configuration or lease files, and independent of host-record,
+   cname and /etc/hosts. They are projected into the DNS cache as
+   authoritative local records by dns_records_update(). The design keeps a
+   single value per record so that further RR types can be added later with
+   minimal change. */
+struct dns_record {
+  unsigned short type;   /* T_A, T_AAAA or T_CNAME */
+  char *name;            /* owned */
+  unsigned long ttl;
+  union all_addr addr;   /* value for T_A / T_AAAA */
+  char *target;          /* owned value for T_CNAME, else NULL */
+  struct dns_record *next;
+};
+#endif
+
 struct ds_config {
   char *name, *digest;
   int digestlen, class, algo, keytag, digest_type;
@@ -1186,6 +1204,9 @@ extern struct daemon {
   struct rrlist *cache_rr, *filter_rr;
   struct host_record *host_records, *host_records_tail;
   struct cname *cnames;
+#ifdef HAVE_DBUS
+  struct dns_record *dns_records;
+#endif
   struct auth_zone *auth_zones;
   struct interface_name *int_names;
   char *mxtarget;
@@ -1396,6 +1417,14 @@ void cache_reload(void);
 void cache_add_dhcp_entry(char *host_name, int prot, union all_addr *host_address, time_t ttd);
 struct in_addr a_record_from_hosts(char *name, time_t now);
 void cache_unhash_dhcp(void);
+#ifdef HAVE_DBUS
+struct dns_record *dns_record_find(struct dns_record *start, unsigned short type,
+				   char *name, union all_addr *addr, char *target);
+struct dns_record *dns_record_add(unsigned short type, char *name, union all_addr *addr,
+				  char *target, unsigned long ttl, int *updated);
+int dns_record_delete(unsigned short type, char *name, union all_addr *addr, char *target);
+void dns_record_clear(void);
+#endif
 void dump_cache(time_t now);
 #ifndef NO_ID
 int cache_make_stat(struct txt_record *t);
