@@ -111,6 +111,24 @@ const char* introspection_xml_template =
 "    </method>\n"
 "    <method name=\"ClearDnsRecords\">\n"
 "    </method>\n"
+"    <signal name=\"DnsRecordAdded\">\n"
+"      <arg name=\"type\" type=\"s\"/>\n"
+"      <arg name=\"name\" type=\"s\"/>\n"
+"      <arg name=\"value\" type=\"s\"/>\n"
+"      <arg name=\"ttl\" type=\"u\"/>\n"
+"    </signal>\n"
+"    <signal name=\"DnsRecordDeleted\">\n"
+"      <arg name=\"type\" type=\"s\"/>\n"
+"      <arg name=\"name\" type=\"s\"/>\n"
+"      <arg name=\"value\" type=\"s\"/>\n"
+"      <arg name=\"ttl\" type=\"u\"/>\n"
+"    </signal>\n"
+"    <signal name=\"DnsRecordUpdated\">\n"
+"      <arg name=\"type\" type=\"s\"/>\n"
+"      <arg name=\"name\" type=\"s\"/>\n"
+"      <arg name=\"value\" type=\"s\"/>\n"
+"      <arg name=\"ttl\" type=\"u\"/>\n"
+"    </signal>\n"
 "    <method name=\"GetMetrics\">\n"
 "      <arg name=\"metrics\" direction=\"out\" type=\"a{su}\"/>\n"
 "    </method>\n"
@@ -755,6 +773,38 @@ static const char *dbus_dns_value(struct dns_record *rec, char *buff)
   return buff;
 }
 
+/* Emit a runtime DNS record signal. The payload (type, name, value, TTL)
+   matches a ListDnsRecords entry, so clients can keep a local cache in sync.
+   Mirrors emit_dbus_signal() for DHCP leases. */
+static void emit_dns_signal(char *signal, struct dns_record *rec)
+{
+  DBusConnection *connection = (DBusConnection *)daemon->dbus;
+  DBusMessage *message;
+  DBusMessageIter args;
+  const char *typestr = dbus_dns_typename(rec->type);
+  const char *value;
+  char buff[ADDRSTRLEN];
+  dbus_uint32_t ttl = rec->ttl;
+
+  if (!connection)
+    return;
+
+  value = dbus_dns_value(rec, buff);
+
+  if (!(message = dbus_message_new_signal(DNSMASQ_PATH, daemon->dbus_name, signal)))
+    return;
+
+  dbus_message_iter_init_append(message, &args);
+
+  if (dbus_message_iter_append_basic(&args, DBUS_TYPE_STRING, &typestr) &&
+      dbus_message_iter_append_basic(&args, DBUS_TYPE_STRING, &rec->name) &&
+      dbus_message_iter_append_basic(&args, DBUS_TYPE_STRING, &value) &&
+      dbus_message_iter_append_basic(&args, DBUS_TYPE_UINT32, &ttl))
+    dbus_connection_send(connection, message, NULL);
+
+  dbus_message_unref(message);
+}
+
 static DBusMessage *dbus_add_dns_record(DBusMessage *message)
 {
   DBusMessageIter iter;
@@ -763,7 +813,8 @@ static DBusMessage *dbus_add_dns_record(DBusMessage *message)
   unsigned short type;
   union all_addr addr;
   char *canon_name = NULL, *canon_target = NULL;
-  int nomem;
+  struct dns_record *rec;
+  int nomem, updated;
 
   if (daemon->port == 0)
     return dbus_message_new_error(message, DBUS_ERROR_FAILED,
@@ -843,14 +894,16 @@ static DBusMessage *dbus_add_dns_record(DBusMessage *message)
 					   "'%s' is a CNAME", name);
     }
 
-  if (!dns_record_add(type, canon_name, (type == T_CNAME) ? NULL : &addr,
-		      canon_target, ttl, NULL))
+  if (!(rec = dns_record_add(type, canon_name, (type == T_CNAME) ? NULL : &addr,
+			     canon_target, ttl, &updated)))
     {
       free(canon_name);
       free(canon_target);
       return dbus_message_new_error(message, DBUS_ERROR_NO_MEMORY,
 				    "Failed to allocate DNS record");
     }
+
+  emit_dns_signal(updated ? "DnsRecordUpdated" : "DnsRecordAdded", rec);
 
   free(canon_name);
   free(canon_target);
@@ -865,6 +918,7 @@ static DBusMessage *dbus_del_dns_record(DBusMessage *message)
   unsigned short type;
   union all_addr addr, *addrp = NULL;
   char *canon_name = NULL, *canon_target = NULL, *target = NULL;
+  struct dns_record *rec = NULL;
   int nomem, count;
   dbus_bool_t ret;
   DBusMessage *reply;
@@ -927,6 +981,10 @@ static DBusMessage *dbus_del_dns_record(DBusMessage *message)
 	}
     }
 
+  /* Signal each record before it is removed so clients can track deletions. */
+  while ((rec = dns_record_find(rec, type, canon_name, addrp, target)))
+    emit_dns_signal("DnsRecordDeleted", rec);
+
   count = dns_record_delete(type, canon_name, addrp, target);
 
   free(canon_name);
@@ -969,6 +1027,17 @@ static DBusMessage *dbus_list_dns_records(DBusMessage *message)
   dbus_message_iter_close_container(&iter, &array);
 
   return reply;
+}
+
+/* Signal each record as deleted, then clear the whole store. */
+static void dbus_clear_dns_records(void)
+{
+  struct dns_record *rec = NULL;
+
+  while ((rec = dns_record_find(rec, 0, NULL, NULL, NULL)))
+    emit_dns_signal("DnsRecordDeleted", rec);
+
+  dns_record_clear();
 }
 
 static DBusMessage *dbus_get_metrics(DBusMessage* message)
@@ -1187,7 +1256,7 @@ DBusHandlerResult message_handler(DBusConnection *connection,
     }
   else if (strcmp(method, "ClearDnsRecords") == 0)
     {
-      dns_record_clear();
+      dbus_clear_dns_records();
     }
   else if (strcmp(method, "GetMetrics") == 0)
     {
