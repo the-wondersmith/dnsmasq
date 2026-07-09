@@ -255,6 +255,45 @@ IPv4 or IPv6 address of the lease to remove.
 Note that this function will trigger the DhcpLeaseRemoved signal and the
 configured DHCP lease script will be run with the "del" action.
 
+AddDnsRecord
+------------
+
+Returns nothing. Adds or updates a runtime DNS record held only in memory for
+the lifetime of the daemon. Runtime records are authoritative for local
+resolution and are independent of the configuration file, /etc/hosts and the
+lease database. They are not saved and do not survive a restart.
+
+This function takes four arguments:
+- A string with the record type: "A", "AAAA" or "CNAME".
+- A string with the record name.
+- A string with the record value: an IPv4 address for "A", an IPv6 address for
+  "AAAA", or the target name for "CNAME".
+- The TTL of the record, in seconds, as an unsigned integer. If zero, the
+  configured local TTL is used.
+
+For "A" and "AAAA" a name may hold several addresses; adding an existing
+type/name/value pair updates only its TTL. A "CNAME" must be the only record
+for its name, and adding a "CNAME" for an existing name replaces its target.
+
+DeleteDnsRecord
+---------------
+
+Returns a boolean which is true if at least one record was removed. Removes
+the runtime DNS records matching the given type and name. The value argument,
+if not empty, further restricts the match to a single address ("A"/"AAAA") or
+target ("CNAME"); if empty, every record of that type and name is removed.
+
+ListDnsRecords
+--------------
+
+Returns an array of (type, name, value, TTL) structures describing every
+runtime DNS record currently held.
+
+ClearDnsRecords
+---------------
+
+Removes every runtime DNS record.
+
 GetMetrics
 ----------
 
