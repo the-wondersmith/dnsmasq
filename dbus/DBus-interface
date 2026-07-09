@@ -343,4 +343,28 @@ DhcpLeaseUpdated
 ----------------
 
 This signal is emitted when a DHCP lease for a given IP address is updated.
- 
+
+Runtime DNS records emit their own signals whenever they change through the
+D-Bus API above. Their parameters mirror a ListDnsRecords entry, so a client
+can keep a local cache in sync:
+
+STRING "A"                (record type: "A", "AAAA" or "CNAME")
+STRING "host.or.fqdn"     (record name)
+STRING "192.0.2.1"        (address, or CNAME target)
+UINT32 3600               (TTL, in seconds)
+
+DnsRecordAdded
+--------------
+
+This signal is emitted when a runtime DNS record is created.
+
+DnsRecordDeleted
+----------------
+
+This signal is emitted when a runtime DNS record is deleted, once per record
+removed by DeleteDnsRecord or ClearDnsRecords.
+
+DnsRecordUpdated
+----------------
+
+This signal is emitted when an existing runtime DNS record is updated.
